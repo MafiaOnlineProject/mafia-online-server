@@ -44,7 +44,6 @@ async function initDb() {
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       username TEXT UNIQUE NOT NULL,
-      password_hash TEXT NOT NULL,
       token TEXT
     )
   `);
@@ -61,6 +60,20 @@ async function initDb() {
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )  
   `);
+
+  await run(`
+    CREATE TABLE IF NOT EXISTS room_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      room_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      username TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      text TEXT NOT NULL,
+      day INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    )
+  `);
+  await run('CREATE INDEX IF NOT EXISTS idx_messages_room ON room_messages(room_id, id)');
 
   const cols = (await all('PRAGMA table_info(users)')).map((c) => c.name);
   if (!cols.includes('token_hash')) await run('ALTER TABLE users ADD COLUMN token_hash TEXT');

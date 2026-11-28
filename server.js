@@ -5,6 +5,7 @@ const { run, get, all, hashToken, initDb } = require('./db');
 const { 
   BOT_NAMES,
   normalizeSettings,
+  isMafiaTeam,
   startGame, 
   resetRoomToWaiting, 
   checkWinCondition, 
@@ -47,6 +48,27 @@ async function authMiddleware(req, res, next) {
   next();
 }
 
+function getWriteChannel(state, userId) {
+  const me = state.players.find((p) => p.id === userId && !p.isLeft);
+  if (!me) return null;
+  if (state.phase === 'WAITING' || state.phase === 'GAME_OVER') return 'public';
+  if (!me.isAlive) return 'dead';
+  if (state.phase === 'DAY_VOTING' || state.phase === 'DAY_RESULTS') return 'public';
+  return isMafiaTeam(me.role) ? 'mafia' : null;
+}
+
+function getReadChannels(state, userId) {
+  const me = state.players.find((p) => p.id === userId && !p.isLeft);
+  if (!me) return [];
+  if (state.phase === 'GAME_OVER') return ['public', 'mafia', 'dead'];
+  const channels = ['public'];
+  if (isMafiaTeam(me.role)) channels.push('mafia');
+  if (!me.isAlive && state.phase !== 'WAITING') channels.push('dead');
+  return channels;
+}
+
+const lastMsgAt = new Map();
+
 function sanitizeRoomForUser(row, state, userId) {
   const me = state.players.find((p) => p.id === userId);
   const amIMafia = me && (me.role === 'MAFIA' || me.role === 'MAFIA_BOSS');
@@ -63,10 +85,7 @@ function sanitizeRoomForUser(row, state, userId) {
       isAlive: p.isAlive,
       isBot: Boolean(p.isBot),
       isLeft: Boolean(p.isLeft),
-      role: canSeeRole ? p.role : null,
-      log: (state.log || [])
-        .filter((e) => e.channel === 'public' && (!e.visibleTo || e.visibleTo === userId))
-        .map(({ visibleTo, ...rest }) => rest)
+      role: canSeeRole ? p.role : null
     };
   });
 
@@ -106,6 +125,7 @@ function sanitizeRoomForUser(row, state, userId) {
     nightActions: safeNightActions,
     dayVotes: revealVotes ? (state.dayVotes || {}) : (myVote ? { [userId]: myVote } : {}),
     detectiveReport: safeDetectiveReport,
+    chatChannel: getWriteChannel(state, userId),
     log: (state.log || [])
       .filter((e) => {
         if (e.visibleTo && e.visibleTo !== userId) return false;
@@ -134,6 +154,71 @@ const roomRoute = (fn) => ah((req, res) => withRoomLock(req.params.id, () => fn(
 const auth = ah(authMiddleware);
 
 app.set('trust proxy', 1);
+
+// Отправка в чат
+app.post('/api/rooms/:id/messages', auth, roomRoute(async (req, res) => {
+  const row = await get('SELECT * FROM rooms WHERE id = ?', [req.params.id]);
+  if (!row) return res.status(404).json({ error: 'Комната закрыта' });
+
+  const state = JSON.parse(row.game_state);
+  const channel = getWriteChannel(state, req.user.id);
+  if (!channel) return res.status(403).json({ error: 'Сейчас писать нельзя' });
+
+  const text = String(req.body.text ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return res.status(400).json({ error: 'Пустое сообщение' });
+  if (text.length > 200) return res.status(400).json({ error: 'Сообщение длиннее 200 символов' });
+
+  const now = Date.now();
+  const key = `${row.id}:${req.user.id}`;
+  if (now - (lastMsgAt.get(key) || 0) < 1000) {
+    return res.status(429).json({ error: 'Не так быстро' });
+  }
+  lastMsgAt.set(key, now);
+
+  const result = await run(
+    `INSERT INTO room_messages (room_id, user_id, username, channel, text, day, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [row.id, req.user.id, req.user.username, channel, text, state.dayNumber || 0, now]
+  );
+
+  await run(
+    `DELETE FROM room_messages WHERE room_id = ? AND id NOT IN
+       (SELECT id FROM room_messages WHERE room_id = ? ORDER BY id DESC LIMIT 300)`,
+    [row.id, row.id]
+  );
+
+  res.json({ ok: true, id: result.id });
+}));
+
+// Чтение чата (только новые, по after)
+app.get('/api/rooms/:id/messages', auth, ah(async (req, res) => {
+  const roomId = Number(req.params.id);
+  const row = await get('SELECT game_state FROM rooms WHERE id = ?', [roomId]);
+  if (!row) return res.status(404).json({ error: 'Комната закрыта' });
+
+  const state = JSON.parse(row.game_state);
+  const channels = getReadChannels(state, req.user.id);
+  if (!channels.length) return res.status(403).json({ error: 'Вы не в этой комнате' });
+
+  const scope = channels.join(',');
+  const after = req.query.scope === scope
+    ? Math.max(0, parseInt(req.query.after, 10) || 0)
+    : 0;
+
+  const marks = channels.map(() => '?').join(',');
+  const rows = await all(
+    `SELECT id, user_id AS userId, username, channel, text, day, created_at AS at
+       FROM room_messages
+      WHERE room_id = ? AND id > ? AND channel IN (${marks})
+      ORDER BY id DESC LIMIT 100`,
+    [roomId, after, ...channels]
+  );
+
+  res.json({ scope, messages: rows.reverse() });
+}));
 
 const regAttempts = new Map();
 function registerLimiter(req, res, next) {
@@ -326,6 +411,7 @@ app.post('/api/rooms/:id/leave', auth, roomRoute(async (req, res) => {
   const activeHumans = state.players.filter((p) => !p.isBot && !p.isLeft);
   if (activeHumans.length === 0) {
     await run('DELETE FROM rooms WHERE id = ?', [row.id]);
+    await run('DELETE FROM room_messages WHERE room_id = ?', [row.id]);
     return res.json({ ok: true });
   }
 
@@ -494,6 +580,8 @@ app.post('/api/rooms/:id/start', auth, roomRoute(async (req, res) => {
     row.id
   ]);
 
+  await run("DELETE FROM room_messages WHERE room_id = ? AND channel != 'public'", [row.id]);
+
   res.json({
     serverTime: Date.now(),
     room: sanitizeRoomForUser({ ...row, status: 'PLAYING' }, state, req.user.id)
@@ -519,6 +607,8 @@ app.post('/api/rooms/:id/restart', auth, roomRoute(async (req, res) => {
     JSON.stringify(state),
     row.id
   ]);
+
+  await run("DELETE FROM room_messages WHERE room_id = ? AND channel != 'public'", [row.id]);
 
   res.json({ room: sanitizeRoomForUser({ ...row, status: 'WAITING' }, state, req.user.id) });
 }));
@@ -595,6 +685,9 @@ initDb().then(() => {
       for (const [ip, list] of regAttempts) {
         if (!list.some((t) => t > cutoff)) regAttempts.delete(ip);
       }
+
+      await run('DELETE FROM room_messages WHERE room_id NOT IN (SELECT id FROM rooms)');
+      for (const [k, t] of lastMsgAt) if (Date.now() - t > 60000) lastMsgAt.delete(k);
     } catch (e) { console.error(e); }
   }, 5 * 60 * 1000);
 });
