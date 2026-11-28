@@ -253,8 +253,8 @@ app.post('/api/auth/register', registerLimiter, ah(async (req, res) => {
   const token = generateToken();
   try {
     const result = await run(
-      'INSERT INTO users (username, password_hash, token_hash, last_seen_at) VALUES (?, ?, ?, ?)',
-      [username, '', hashToken(token), Date.now()]
+      'INSERT INTO users (username, token_hash, last_seen_at) VALUES (?, ?, ?)',
+      [username, hashToken(token), Date.now()]
     );
     res.json({ token, user: { id: result.id, username } });
   } catch (err) {

@@ -144,7 +144,7 @@ function assignRoles(players, rawSettings = {}) {
     if (settings.enableManiac) {
       rolesPool.push('MANIAC');
     } else {
-      rolesPool.push('MAFIA'); // Если Маньяк выключен при 12+, добавляем 3-ю Мафию
+      rolesPool.push('MAFIA');
     }
   }
 
@@ -357,7 +357,6 @@ function resolveNight(state) {
   const maniac = updatedPlayers.find((p) => p.role === 'MANIAC' && p.isAlive);
   const shooter = getActiveMafiaShooter(updatedPlayers);
 
-  // Любовница блокирует способность своей цели на эту ночь
   const isDoctorBlocked = doctor && mistressTargetId === doctor.id;
   const isDetectiveBlocked = detective && mistressTargetId === detective.id;
   const isMafiaBlocked = shooter && mistressTargetId === shooter.id;
