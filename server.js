@@ -73,11 +73,12 @@ function sanitizeRoomForUser(row, state, userId) {
   const me = state.players.find((p) => p.id === userId);
   const amIMafia = me && (me.role === 'MAFIA' || me.role === 'MAFIA_BOSS');
   const isGameOver = state.phase === 'GAME_OVER';
+  const hideRoles = normalizeSettings(state.settings).hideRoles;
 
   const safePlayers = state.players.map((p) => {
     const isMe = p.id === userId;
     const isFellowMafia = amIMafia && (p.role === 'MAFIA' || p.role === 'MAFIA_BOSS');
-    const canSeeRole = isGameOver || !p.isAlive || isMe || isFellowMafia;
+    const canSeeRole = isGameOver || (!p.isAlive && !hideRoles) || isMe || isFellowMafia;
 
     return {
       id: p.id,

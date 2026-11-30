@@ -71,7 +71,8 @@ function normalizeSettings(raw = {}) {
     dayDurationSec,
     nightDurationSec,
     enableMistress: raw.enableMistress !== false,
-    enableManiac: raw.enableManiac !== false
+    enableManiac: raw.enableManiac !== false,
+    hideRoles: raw.hideRoles === true
   };
 }
 
@@ -173,11 +174,11 @@ function getActiveNightActor(state) {
   return step ? alive.find((p) => step.roles.includes(p.role)) || null : null;
 }
 
-function getNextNightPhase(players, startFromIndex = 0) {
+function getNextNightPhase(players, startFromIndex = 0, includeDead = false) {
   for (let i = startFromIndex; i < NIGHT_ROLES_ORDER.length; i++) {
     const step = NIGHT_ROLES_ORDER[i];
-    const hasAliveActor = players.some((p) => p.isAlive && step.roles.includes(p.role));
-    if (hasAliveActor) {
+    const hasActor = players.some((p) => step.roles.includes(p.role) && (includeDead || p.isAlive));
+    if (hasActor) {
       return step.phase;
     }
   }
@@ -240,13 +241,17 @@ function performBotActions(state) {
   const step = getNightStep(state.phase);
   if (step) {
     const actor = getActiveNightActor(state);
+    const maxDelay = Math.min(20000, settings.nightDurationSec * 1000 - 5000);
+
     if (actor?.isBot && !state.nightActions[step.actionKey]) {
-      const maxDelay = Math.min(20000, settings.nightDurationSec * 1000 - 5000);
       if (now >= getBotActTime(state, actor.id, maxDelay)) {
         const choice = randomItem(step.getBotTargets(alive, actor, state));
-        if (choice) {
-          state.nightActions[step.actionKey] = choice.id;
-        }
+        if (choice) state.nightActions[step.actionKey] = choice.id;
+      }
+    } else if (!actor && settings.hideRoles) {
+      const ghostKey = `${step.actionKey}_GHOST`;
+      if (!state.nightActions[ghostKey] && now >= getBotActTime(state, 'ghost', maxDelay)) {
+        state.nightActions[ghostKey] = true;
       }
     }
     return state;
@@ -288,19 +293,23 @@ function isPhaseReadyToAdvance(state) {
     return state.players.filter((p) => p.isAlive).every((p) => Boolean(state.dayVotes[p.id]));
   }
   const step = getNightStep(state.phase);
-  return step ? Boolean(state.nightActions[step.actionKey]) : false;
+  return step
+    ? Boolean(state.nightActions[step.actionKey] || state.nightActions[`${step.actionKey}_GHOST`])
+    : false;
 }
 
 function handlePlayerLeaveInPhase(state, leftPlayer) {
   state = performBotActions(state);
 
   const alive = state.players.filter((p) => p.isAlive);
-  const noActiveActorLeft =
+  const hideRoles = normalizeSettings(state.settings).hideRoles;
+  const noActiveActorLeft = !hideRoles && (
     (state.phase === 'NIGHT_MISTRESS' && !alive.some((p) => p.role === 'MISTRESS')) ||
     (state.phase === 'NIGHT_DOCTOR' && !alive.some((p) => p.role === 'DOCTOR')) ||
     (state.phase === 'NIGHT_MAFIA' && !getActiveMafiaShooter(alive)) ||
     (state.phase === 'NIGHT_MANIAC' && !alive.some((p) => p.role === 'MANIAC')) ||
-    (state.phase === 'NIGHT_DETECTIVE' && !alive.some((p) => p.role === 'DETECTIVE'));
+    (state.phase === 'NIGHT_DETECTIVE' && !alive.some((p) => p.role === 'DETECTIVE'))
+  );
 
   if ((noActiveActorLeft || isPhaseReadyToAdvance(state)) && state.phaseEndsAt && state.phaseEndsAt - Date.now() > 3000) {
     state.phaseEndsAt = Date.now() + 3000;
@@ -520,7 +529,11 @@ function resolveDay(state) {
     const exiled = updatedPlayers.find((p) => p.id === candidateId);
     if (exiled) {
       exiled.isAlive = false;
-      announcement = `По итогам голосования город покидает ${exiled.username} ({{ROLE:${exiled.role}}}).`;
+
+      const hide = normalizeSettings(state.settings).hideRoles;
+      announcement = hide
+        ? `По итогам голосования город покидает ${exiled.username}.`
+        : `По итогам голосования город покидает ${exiled.username} ({{ROLE:${exiled.role}}}).`;
     }
   }
 
@@ -552,7 +565,8 @@ function resolveDay(state) {
 }
 
 function startNextNightFromDayResults(state) {
-  const nextNightPhase = getNextNightPhase(state.players, 0) || 'DAY_VOTING';
+  const nextNightPhase = 
+    getNextNightPhase(state.players, 0, normalizeSettings(state.settings).hideRoles) || 'DAY_VOTING';
 
   const firstRoleMap = {
     NIGHT_MISTRESS: 'Просыпается Любовница и делает свой выбор...',
@@ -607,7 +621,8 @@ function advancePhaseIfExpired(state) {
 
   const currentIdx = NIGHT_ROLES_ORDER.findIndex((step) => step.phase === state.phase);
   if (currentIdx !== -1) {
-    const nextPhase = getNextNightPhase(state.players, currentIdx + 1);
+    const nextPhase = 
+      getNextNightPhase(state.players, currentIdx + 1, normalizeSettings(state.settings).hideRoles);
     if (nextPhase) {
       let nextState = {
         ...state,
