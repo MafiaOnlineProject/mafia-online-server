@@ -141,6 +141,20 @@ function getReadChannels(state, userId) {
   return channels;
 }
 
+async function flushBotChat(roomId, state) {
+  if (!state.botChat?.length) return false;
+
+  for (const m of state.botChat) {
+    await run(
+      `INSERT INTO room_messages (room_id, user_id, username, channel, text, day, created_at)
+       VALUES (?, ?, ?, 'public', ?, ?, ?)`,
+      [roomId, m.userId, m.username, m.text, m.day, Date.now()]
+    );
+  }
+  state.botChat = [];
+  return true;
+}
+
 async function findActiveRoom(userId) {
   const rows = await all('SELECT * FROM rooms ORDER BY id DESC');
   for (const row of rows) {
@@ -480,8 +494,10 @@ app.get('/api/rooms/:id', auth, roomRoute(async (req, res) => {
   if (!state) return res.status(404).json({ error: 'Комната закрыта' });
 
   const check = advancePhaseIfExpired(state);
-  if (check.changed) {
-    state = check.state;
+  state = check.state;
+  const sent = await flushBotChat(row.id, state);
+
+  if (check.changed || sent) {
     await run('UPDATE rooms SET game_state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [
       JSON.stringify(state),
       row.id

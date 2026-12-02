@@ -29,7 +29,11 @@ const NIGHT_ROLES_ORDER = [
     phase: 'NIGHT_DETECTIVE',
     actionKey: 'DETECTIVE',
     roles: ['DETECTIVE'],
-    getBotTargets: (alive, actor) => alive.filter((p) => p.id !== actor.id)
+    getBotTargets: (alive, actor, state) => {
+      const others = alive.filter((p) => p.id !== actor.id);
+      const fresh = others.filter((p) => !state.botDetective?.checked.includes(p.id));
+      return fresh.length ? fresh : others;
+    }
   }
 ];
 
@@ -233,6 +237,17 @@ function randomItem(arr) {
   return arr[Math.floor(Math.random() * arr.length)];
 }
 
+function speakAsDetective(state, bot) {
+  const info = state.botDetective;
+  if (bot.role !== 'DETECTIVE' || !info?.pending.length) return;
+  if (state.dayNumber < info.revealDay) return;
+
+  info.pending.forEach((text) => {
+    state.botChat.push({ userId: bot.id, username: bot.username, text, day: state.dayNumber });
+  });
+  info.pending = [];
+}
+
 function performBotActions(state) {
   const alive = state.players.filter((p) => p.isAlive);
   const settings = normalizeSettings(state.settings);
@@ -264,6 +279,7 @@ function performBotActions(state) {
       .filter((p) => p.isBot && !state.dayVotes[p.id])
       .forEach((bot) => {
         if (now < getBotActTime(state, bot.id, maxDelay)) return;
+        speakAsDetective(state, bot);
 
         const isBotMafia = isMafiaTeam(bot.role);
         const targets = alive.filter((p) => {
@@ -336,6 +352,8 @@ function startGame(state) {
     dayVotes: {},
     dayAlibiId: null,
     lastTargets: { MISTRESS: null, DOCTOR: null },
+    botDetective: { revealDay: 2 + Math.floor(Math.random() * 2), checked: [], pending: [] },
+    botChat: [],
     log: [],
     logSeq: 0
   };
@@ -439,6 +457,11 @@ function resolveNight(state) {
           detectiveId: detective.id,
           message: `Результат проверки: игрок ${target.username} — ${statusLabel}`
         };
+
+        if (detective.isBot && state.botDetective) {
+          state.botDetective.checked.push(target.id);
+          state.botDetective.pending.push(`Ночь ${state.dayNumber}: ${target.username} — ${statusLabel}`);
+        }
       }
     }
   }
@@ -715,6 +738,8 @@ function resetRoomToWaiting(state) {
     nightActions: {},
     dayVotes: {},
     lastTargets: { MISTRESS: null, DOCTOR: null },
+    botDetective: null,
+    botChat: [],
     log: [],
     logSeq: 0
   };
