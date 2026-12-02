@@ -170,13 +170,13 @@ const lastMsgAt = new Map();
 
 function sanitizeRoomForUser(row, state, userId) {
   const me = state.players.find((p) => p.id === userId);
-  const amIMafia = me && (me.isMafiaTeam);
+  const amIMafia = me && isMafiaTeam(me.role);
   const isGameOver = state.phase === 'GAME_OVER';
   const hideRoles = normalizeSettings(state.settings).hideRoles;
 
   const safePlayers = state.players.map((p) => {
     const isMe = p.id === userId;
-    const isFellowMafia = amIMafia && (p.isMafiaTeam);
+    const isFellowMafia = amIMafia && isMafiaTeam(p.role);
     const canSeeRole = isGameOver || (!p.isAlive && !hideRoles) || isMe || isFellowMafia;
 
     return {

@@ -504,7 +504,7 @@ function resolveNight(state) {
       nightActions: {},
       dayVotes: {},
       dayAlibiId: null,
-      lastTargets: updatedLastTargets
+      lastTargets: updatedLastTargets,
     };
   }
 
@@ -518,13 +518,11 @@ function resolveNight(state) {
     nightActions: {},
     dayVotes: {},
     dayAlibiId,
-    lastTargets: updatedLastTargets
+    lastTargets: updatedLastTargets,
+    lastAnnouncement: ''
   };
 
   dayState = performBotActions(dayState);
-  if (isPhaseReadyToAdvance(dayState)) {
-    dayState.phaseEndsAt = Date.now() + 3000;
-  }
 
   return dayState;
 }
@@ -590,7 +588,8 @@ function resolveDay(state) {
     phaseEndsAt: Date.now() + 5000,
     players: updatedPlayers,
     nightActions: {},
-    dayAlibiId: null
+    dayAlibiId: null,
+    lastAnnouncement: ''
   };
 }
 
