@@ -29,6 +29,10 @@ function generateRoomCode() {
   return String(Math.floor(1000 + Math.random() * 9000));
 }
 
+const SEEN_UPDATE_MS = 10 * 1000;
+const OFFLINE_MS = 90 * 1000;
+const SERVER_STARTED_AT = Date.now();
+
 async function authMiddleware(req, res, next) {
   const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
   if (!token) return res.status(401).json({ error: 'Требуется авторизация' });
@@ -40,12 +44,82 @@ async function authMiddleware(req, res, next) {
   if (!user) return res.status(401).json({ error: 'Недействительная сессия' });
 
   const now = Date.now();
-  if (now - user.last_seen_at > 60 * 1000) {
+  if (now - user.last_seen_at > SEEN_UPDATE_MS) {
     await run('UPDATE users SET last_seen_at = ? WHERE id = ?', [now, user.id]);
   }
 
   req.user = { id: user.id, username: user.username };
   next();
+}
+
+async function removeFromRoom(row, state, player) {
+  if (row.status === 'WAITING') {
+    state.players = state.players.filter((p) => p.id !== player.id);
+  } else {
+    player.isAlive = false;
+    player.isLeft = true;
+    delete state.dayVotes[player.id];
+
+    if (state.phase !== 'GAME_OVER') {
+      pushLog(state, `Игрок ${player.username} покинул игру.`, { type: 'leave' });
+      const winMessage = checkWinCondition(state.players);
+      if (winMessage) {
+        state.phase = 'GAME_OVER';
+        state.phaseEndsAt = null;
+        state.lastAnnouncement = winMessage;
+        pushLog(state, winMessage, { type: 'end' });
+      } else {
+        state = handlePlayerLeaveInPhase(state);
+      }
+    }
+  }
+
+  const humans = state.players.filter((p) => !p.isBot && !p.isLeft);
+  if (!humans.length) {
+    await run('DELETE FROM rooms WHERE id = ?', [row.id]);
+    await run('DELETE FROM room_messages WHERE room_id = ?', [row.id]);
+    return null;
+  }
+
+  if (!humans.some((p) => p.id === row.host_id)) row.host_id = humans[0].id;
+  await run(
+    'UPDATE rooms SET host_id = ?, game_state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+    [row.host_id, JSON.stringify(state), row.id]
+  );
+  return state;
+}
+
+async function dropOfflinePlayers(row, state) {
+  if (Date.now() - SERVER_STARTED_AT < OFFLINE_MS) return state;
+
+  const humans = state.players.filter((p) => !p.isBot && !p.isLeft);
+  if (!humans.length) return state;
+
+  const marks = humans.map(() => '?').join(',');
+  const online = await all(
+    `SELECT id FROM users WHERE id IN (${marks}) AND last_seen_at > ?`,
+    [...humans.map((p) => p.id), Date.now() - OFFLINE_MS]
+  );
+  const onlineIds = new Set(online.map((u) => u.id));
+
+  for (const player of humans) {
+    if (onlineIds.has(player.id)) continue;
+    state = await removeFromRoom(row, state, player);
+    if (!state) return null;
+  }
+  return state;
+}
+
+async function sweepRooms() {
+  const rooms = await all('SELECT id FROM rooms');
+
+  for (const { id } of rooms) {
+    await withRoomLock(id, async () => {
+      const row = await get('SELECT * FROM rooms WHERE id = ?', [id]);
+      if (!row) return;
+      await dropOfflinePlayers(row, JSON.parse(row.game_state));
+    });
+  }
 }
 
 function getWriteChannel(state, userId) {
@@ -67,17 +141,28 @@ function getReadChannels(state, userId) {
   return channels;
 }
 
+async function findActiveRoom(userId) {
+  const rows = await all('SELECT * FROM rooms ORDER BY id DESC');
+  for (const row of rows) {
+    try {
+      const state = JSON.parse(row.game_state);
+      if (state.players.some((p) => p.id === userId && !p.isLeft)) return { row, state };
+    } catch {}
+  }
+  return null;
+}
+
 const lastMsgAt = new Map();
 
 function sanitizeRoomForUser(row, state, userId) {
   const me = state.players.find((p) => p.id === userId);
-  const amIMafia = me && (me.role === 'MAFIA' || me.role === 'MAFIA_BOSS');
+  const amIMafia = me && (me.isMafiaTeam);
   const isGameOver = state.phase === 'GAME_OVER';
   const hideRoles = normalizeSettings(state.settings).hideRoles;
 
   const safePlayers = state.players.map((p) => {
     const isMe = p.id === userId;
-    const isFellowMafia = amIMafia && (p.role === 'MAFIA' || p.role === 'MAFIA_BOSS');
+    const isFellowMafia = amIMafia && (p.isMafiaTeam);
     const canSeeRole = isGameOver || (!p.isAlive && !hideRoles) || isMe || isFellowMafia;
 
     return {
@@ -89,11 +174,6 @@ function sanitizeRoomForUser(row, state, userId) {
       role: canSeeRole ? p.role : null
     };
   });
-
-  const safeDetectiveReport =
-    state.detectiveReport && state.detectiveReport.detectiveId === userId
-      ? state.detectiveReport
-      : null;
 
   const safeNightActions = {
     MISTRESS: me?.role === 'MISTRESS' ? state.nightActions?.MISTRESS || null : null,
@@ -125,7 +205,6 @@ function sanitizeRoomForUser(row, state, userId) {
     players: safePlayers,
     nightActions: safeNightActions,
     dayVotes: revealVotes ? (state.dayVotes || {}) : (myVote ? { [userId]: myVote } : {}),
-    detectiveReport: safeDetectiveReport,
     chatChannel: getWriteChannel(state, userId),
     log: (state.log || [])
       .filter((e) => {
@@ -273,18 +352,10 @@ app.post('/api/auth/logout', auth, ah(async (req, res) => {
 
 // Проверка сессии
 app.get('/api/me', auth, ah(async (req, res) => {
-  const rows = await all("SELECT * FROM rooms ORDER BY id DESC");
-  let activeRoom = null;
-
-  for (const r of rows) {
-    try {
-      const state = JSON.parse(r.game_state);
-      if (state.players.some((p) => p.id === req.user.id && !p.isLeft)) {
-        activeRoom = sanitizeRoomForUser(r, state, req.user.id);
-        break;
-      }
-    } catch {}
-  }
+  const found = await findActiveRoom(req.user.id);
+  const activeRoom = found
+    ? sanitizeRoomForUser(found.row, found.state, req.user.id)
+    : null;
 
   res.json({ serverTime: Date.now(), user: req.user, activeRoom });
 }));
@@ -310,6 +381,10 @@ app.get('/api/rooms', auth, ah(async (req, res) => {
 
 // Создание комнаты
 app.post('/api/rooms', auth, ah(async (req, res) => {
+  if (await findActiveRoom(req.user.id)) {
+    return res.status(400).json({ error: 'Вы уже в другой комнате, обновите страницу' });
+  }
+
   const rawName = typeof req.body.name === 'string' ? req.body.name.trim() : '';
   const name = rawName.slice(0, 30) || `Комната ${req.user.username}`;
   const settings = normalizeSettings(req.body.settings);
@@ -355,6 +430,11 @@ app.post('/api/rooms/:id/join', auth, roomRoute(async (req, res) => {
   if (me && !me.isLeft) {
     return res.json({ serverTime: Date.now(), room: sanitizeRoomForUser(row, state, req.user.id) });
   }
+
+  if (await findActiveRoom(req.user.id)) {
+    return res.status(400).json({ error: 'Вы уже в другой комнате, обновите страницу' });
+  }
+
   if (row.status !== 'WAITING') {
     return res.status(400).json({ error: 'Игра уже началась' });
   }
@@ -385,42 +465,7 @@ app.post('/api/rooms/:id/leave', auth, roomRoute(async (req, res) => {
   const leavingPlayer = state.players.find((p) => p.id === req.user.id && !p.isLeft);
   if (!leavingPlayer) return res.json({ ok: true });
 
-  if (row.status === 'WAITING') {
-    state.players = state.players.filter((p) => p.id !== req.user.id);
-  } else {
-    leavingPlayer.isAlive = false;
-    leavingPlayer.isLeft = true;
-    delete state.dayVotes[leavingPlayer.id];
-
-    if (state.phase !== 'GAME_OVER') {
-      const leaveText = `Игрок ${leavingPlayer.username} покинул игру.`;
-      state.lastAnnouncement = leaveText;
-      pushLog(state, leaveText, { type: 'leave' });
-
-      const winMessage = checkWinCondition(state.players);
-      if (winMessage) {
-        state.phase = 'GAME_OVER';
-        state.phaseEndsAt = null;
-        state.lastAnnouncement += ` ${winMessage}`;
-        pushLog(state, winMessage, { type: 'end' })
-      } else {
-        state = handlePlayerLeaveInPhase(state, leavingPlayer);
-      }
-    }
-  }
-
-  const activeHumans = state.players.filter((p) => !p.isBot && !p.isLeft);
-  if (activeHumans.length === 0) {
-    await run('DELETE FROM rooms WHERE id = ?', [row.id]);
-    await run('DELETE FROM room_messages WHERE room_id = ?', [row.id]);
-    return res.json({ ok: true });
-  }
-
-  const newHostId = row.host_id === leavingPlayer.id ? activeHumans[0].id : row.host_id;
-  await run('UPDATE rooms SET host_id = ?, game_state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', 
-    [newHostId, JSON.stringify(state), row.id]
-  );
-
+  await removeFromRoom(row, state, leavingPlayer);
   res.json({ ok: true });
 }));
 
@@ -430,6 +475,10 @@ app.get('/api/rooms/:id', auth, roomRoute(async (req, res) => {
   if (!row) return res.status(404).json({ error: 'Комната закрыта' });
 
   let state = JSON.parse(row.game_state);
+
+  state = await dropOfflinePlayers(row, state);
+  if (!state) return res.status(404).json({ error: 'Комната закрыта' });
+
   const check = advancePhaseIfExpired(state);
   if (check.changed) {
     state = check.state;
@@ -581,7 +630,7 @@ app.post('/api/rooms/:id/start', auth, roomRoute(async (req, res) => {
     row.id
   ]);
 
-  await run("DELETE FROM room_messages WHERE room_id = ? AND channel != 'public'", [row.id]);
+  await run("DELETE FROM room_messages WHERE room_id = ?", [row.id]);
 
   res.json({
     serverTime: Date.now(),
@@ -609,7 +658,7 @@ app.post('/api/rooms/:id/restart', auth, roomRoute(async (req, res) => {
     row.id
   ]);
 
-  await run("DELETE FROM room_messages WHERE room_id = ? AND channel != 'public'", [row.id]);
+  await run("DELETE FROM room_messages WHERE room_id = ?", [row.id]);
 
   res.json({ room: sanitizeRoomForUser({ ...row, status: 'WAITING' }, state, req.user.id) });
 }));
@@ -691,4 +740,8 @@ initDb().then(() => {
       for (const [k, t] of lastMsgAt) if (Date.now() - t > 60000) lastMsgAt.delete(k);
     } catch (e) { console.error(e); }
   }, 5 * 60 * 1000);
+
+  setInterval(() => {
+    sweepRooms().catch((e) => console.error(e));
+  }, 30 * 1000);
 });

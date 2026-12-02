@@ -298,20 +298,16 @@ function isPhaseReadyToAdvance(state) {
     : false;
 }
 
-function handlePlayerLeaveInPhase(state, leftPlayer) {
+function handlePlayerLeaveInPhase(state) {
   state = performBotActions(state);
 
-  const alive = state.players.filter((p) => p.isAlive);
+  const isNight = Boolean(getNightStep(state.phase));
   const hideRoles = normalizeSettings(state.settings).hideRoles;
-  const noActiveActorLeft = !hideRoles && (
-    (state.phase === 'NIGHT_MISTRESS' && !alive.some((p) => p.role === 'MISTRESS')) ||
-    (state.phase === 'NIGHT_DOCTOR' && !alive.some((p) => p.role === 'DOCTOR')) ||
-    (state.phase === 'NIGHT_MAFIA' && !getActiveMafiaShooter(alive)) ||
-    (state.phase === 'NIGHT_MANIAC' && !alive.some((p) => p.role === 'MANIAC')) ||
-    (state.phase === 'NIGHT_DETECTIVE' && !alive.some((p) => p.role === 'DETECTIVE'))
-  );
+  const noActiveActorLeft = isNight && !hideRoles && !getActiveNightActor(state);
 
-  if ((noActiveActorLeft || isPhaseReadyToAdvance(state)) && state.phaseEndsAt && state.phaseEndsAt - Date.now() > 3000) {
+  const shouldHurry = noActiveActorLeft || isPhaseReadyToAdvance(state);
+
+  if (shouldHurry && state.phaseEndsAt && state.phaseEndsAt - Date.now() > 3000) {
     state.phaseEndsAt = Date.now() + 3000;
   }
 
@@ -340,7 +336,6 @@ function startGame(state) {
     dayVotes: {},
     dayAlibiId: null,
     lastTargets: { MISTRESS: null, DOCTOR: null },
-    detectiveReport: null,
     log: [],
     logSeq: 0
   };
@@ -383,7 +378,7 @@ function resolveNight(state) {
     const visited = updatedPlayers.find((p) => p.id === mistressTargetId);
     if (visited) {
       dayAlibiId = visited.id;
-      announcement += `Любовница провела ночь у игрока ${visited.username} (у него алиби на дневном голосовании). `;
+      announcement += `Любовница провела ночь у игрока ${visited.username} (его нельзя исключить на дневном голосовании). `;
     }
   }
 
@@ -470,8 +465,7 @@ function resolveNight(state) {
       nightActions: {},
       dayVotes: {},
       dayAlibiId: null,
-      lastTargets: updatedLastTargets,
-      detectiveReport
+      lastTargets: updatedLastTargets
     };
   }
 
@@ -485,8 +479,7 @@ function resolveNight(state) {
     nightActions: {},
     dayVotes: {},
     dayAlibiId,
-    lastTargets: updatedLastTargets,
-    detectiveReport
+    lastTargets: updatedLastTargets
   };
 
   dayState = performBotActions(dayState);
@@ -548,8 +541,7 @@ function resolveDay(state) {
       lastAnnouncement: `${winMessage}`,
       players: updatedPlayers,
       nightActions: {},
-      dayAlibiId: null,
-      detectiveReport: null
+      dayAlibiId: null
     };
   }
 
@@ -559,8 +551,7 @@ function resolveDay(state) {
     phaseEndsAt: Date.now() + 5000,
     players: updatedPlayers,
     nightActions: {},
-    dayAlibiId: null,
-    detectiveReport: null
+    dayAlibiId: null
   };
 }
 
@@ -586,8 +577,7 @@ function startNextNightFromDayResults(state) {
     players: state.players,
     nightActions: {},
     dayVotes: {},
-    dayAlibiId: null,
-    detectiveReport: null
+    dayAlibiId: null
   };
 
   nextState = performBotActions(nextState);
@@ -725,7 +715,6 @@ function resetRoomToWaiting(state) {
     nightActions: {},
     dayVotes: {},
     lastTargets: { MISTRESS: null, DOCTOR: null },
-    detectiveReport: null,
     log: [],
     logSeq: 0
   };

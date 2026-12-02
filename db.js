@@ -81,14 +81,6 @@ async function initDb() {
     await run('ALTER TABLE users ADD COLUMN last_seen_at INTEGER NOT NULL DEFAULT 0');
   }
 
-  if (cols.includes('token')) {
-    const old = await all('SELECT id, token FROM users WHERE token_hash IS NULL AND token IS NOT NULL');
-    for (const u of old) {
-      await run('UPDATE users SET token_hash = ?, last_seen_at = ? WHERE id = ?',
-        [hashToken(u.token), Date.now(), u.id]);
-    }
-  }
-
   await run('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_token_hash ON users(token_hash)');
   try {
     await run('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_name_nocase ON users(username COLLATE NOCASE)');
