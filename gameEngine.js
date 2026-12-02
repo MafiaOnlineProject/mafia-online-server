@@ -282,9 +282,15 @@ function performBotActions(state) {
         speakAsDetective(state, bot);
 
         const isBotMafia = isMafiaTeam(bot.role);
+        const info = bot.role === 'DETECTIVE' ? state.botDetective : null;
+
         const targets = alive.filter((p) => {
           if (p.id === bot.id || p.id === state.dayAlibiId) return false;
           if (isBotMafia && isMafiaTeam(p.role)) return false;
+
+          const isCleared = info?.checked.includes(p.id) && !info.suspects?.includes(p.id);
+          if (isCleared) return false;
+
           return true;
         });
         if (!targets.length) return;
@@ -292,10 +298,15 @@ function performBotActions(state) {
         const validIds = new Set(targets.map((p) => p.id));
         const existingVotes = Object.values(state.dayVotes).filter((id) => validIds.has(id));
 
+        const knownCriminal = bot.role === 'DETECTIVE'
+          ? state.botDetective?.suspects?.find((id) => validIds.has(id))
+          : null;
+
         const targetId =
-          existingVotes.length > 0 && Math.random() < 0.7
+          knownCriminal ||
+          (existingVotes.length > 0 && Math.random() < 0.7
             ? randomItem(existingVotes)
-            : randomItem(targets)?.id;
+            : randomItem(targets)?.id);
 
         if (targetId) state.dayVotes[bot.id] = targetId;
       });
@@ -352,7 +363,7 @@ function startGame(state) {
     dayVotes: {},
     dayAlibiId: null,
     lastTargets: { MISTRESS: null, DOCTOR: null },
-    botDetective: { revealDay: 2 + Math.floor(Math.random() * 2), checked: [], pending: [] },
+    botDetective: { revealDay: 2 + Math.floor(Math.random() * 2), checked: [], pending: [], suspects: [] },
     botChat: [],
     log: [],
     logSeq: 0
@@ -459,8 +470,13 @@ function resolveNight(state) {
         };
 
         if (detective.isBot && state.botDetective) {
-          state.botDetective.checked.push(target.id);
-          state.botDetective.pending.push(`Ночь ${state.dayNumber}: ${target.username} — ${statusLabel}`);
+          const info = state.botDetective;
+          info.checked.push(target.id);
+          info.pending.push(`Ночь ${state.dayNumber}: ${target.username} — ${statusLabel}`);
+
+          if (isMafiaTeam(target.role) || target.role === 'MANIAC') {
+            info.suspects = [...(info.suspects || []), target.id];
+          }
         }
       }
     }
