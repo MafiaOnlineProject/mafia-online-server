@@ -166,6 +166,29 @@ async function findActiveRoom(userId) {
   return null;
 }
 
+function roomSummary(row, state) {
+  return {
+    id: row.id,
+    name: row.name,
+    code: row.code,
+    status: row.status,
+    phase: state.phase,
+    playerCount: state.players.filter((p) => !p.isLeft).length,
+    maxPlayers: state.settings?.maxPlayers || 12,
+    isPrivate: Boolean(state.settings?.isPrivate)
+  };
+}
+
+const codeAttempts = new Map();
+function codeRateLimited(userId) {
+  const now = Date.now();
+  const list = (codeAttempts.get(userId) || []).filter((t) => now - t < 60 * 1000);
+  if (list.length >= 15) return true;
+  list.push(now);
+  codeAttempts.set(userId, list);
+  return false;
+}
+
 const lastMsgAt = new Map();
 
 function sanitizeRoomForUser(row, state, userId) {
@@ -374,21 +397,13 @@ app.get('/api/me', auth, ah(async (req, res) => {
   res.json({ serverTime: Date.now(), user: req.user, activeRoom });
 }));
 
-// Список комнат
+// Список комнат без частных
 app.get('/api/rooms', auth, ah(async (req, res) => {
-  const rows = await all("SELECT * FROM rooms ORDER BY id DESC");
-  const rooms = rows.map((r) => {
-    const state = JSON.parse(r.game_state);
-    return {
-      id: r.id,
-      name: r.name,
-      code: r.code,
-      status: r.status,
-      phase: state.phase,
-      playerCount: state.players.filter((p) => !p.isLeft).length,
-      maxPlayers: state.settings?.maxPlayers || 12
-    };
-  });
+  const rows = await all('SELECT * FROM rooms ORDER BY id DESC');
+  const rooms = rows
+    .map((r) => ({ r, state: JSON.parse(r.game_state) }))
+    .filter(({ state }) => !state.settings?.isPrivate)
+    .map(({ r, state }) => roomSummary(r, state));
 
   res.json({ rooms });
 }));
@@ -433,9 +448,8 @@ app.post('/api/rooms', auth, ah(async (req, res) => {
   });
 }));
 
-// Вход в комнату
-app.post('/api/rooms/:id/join', auth, roomRoute(async (req, res) => {
-  const row = await get('SELECT * FROM rooms WHERE id = ?', [req.params.id]);
+async function doJoin(req, res, roomId, viaCode) {
+  const row = await get('SELECT * FROM rooms WHERE id = ?', [roomId]);
   if (!row) return res.status(404).json({ error: 'Комната не найдена' });
 
   const state = JSON.parse(row.game_state);
@@ -443,6 +457,10 @@ app.post('/api/rooms/:id/join', auth, roomRoute(async (req, res) => {
 
   if (me && !me.isLeft) {
     return res.json({ serverTime: Date.now(), room: sanitizeRoomForUser(row, state, req.user.id) });
+  }
+
+  if (state.settings?.isPrivate && !viaCode) {
+    return res.status(403).json({ error: 'Частная комната: вход только по коду' });
   }
 
   if (await findActiveRoom(req.user.id)) {
@@ -460,14 +478,31 @@ app.post('/api/rooms/:id/join', auth, roomRoute(async (req, res) => {
 
   state.players.push({ id: req.user.id, username: req.user.username, role: null, isAlive: true });
   await run(
-    'UPDATE rooms SET game_state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', 
+    'UPDATE rooms SET game_state = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
     [JSON.stringify(state), row.id]
   );
 
-  res.json({ 
-    serverTime: Date.now(),
-    room: sanitizeRoomForUser(row, state, req.user.id) 
-  });
+  res.json({ serverTime: Date.now(), room: sanitizeRoomForUser(row, state, req.user.id) });
+}
+
+// Вход из лобби (только открытые комнаты)
+app.post('/api/rooms/:id/join', auth, roomRoute((req, res) =>
+  doJoin(req, res, req.params.id, false)));
+
+// Вход по коду (открытые и частные)
+app.post('/api/rooms/join-by-code', auth, ah(async (req, res) => {
+  const code = String(req.body?.code ?? '').trim();
+  if (!/^\d{4}$/.test(code)) {
+    return res.status(400).json({ error: 'Код состоит из 4 цифр' });
+  }
+  if (codeRateLimited(req.user.id)) {
+    return res.status(429).json({ error: 'Слишком много попыток, подождите минуту' });
+  }
+
+  const found = await get('SELECT id FROM rooms WHERE code = ?', [code]);
+  if (!found) return res.status(404).json({ error: 'Комната с таким кодом не найдена' });
+
+  await withRoomLock(found.id, () => doJoin(req, res, found.id, true));
 }));
 
 // Выход из комнаты
@@ -750,6 +785,10 @@ initDb().then(() => {
       const cutoff = Date.now() - 60 * 1000;
       for (const [ip, list] of regAttempts) {
         if (!list.some((t) => t > cutoff)) regAttempts.delete(ip);
+      }
+
+      for (const [id, list] of codeAttempts) {
+        if (!list.some((t) => t > cutoff)) codeAttempts.delete(id);
       }
 
       await run('DELETE FROM room_messages WHERE room_id NOT IN (SELECT id FROM rooms)');

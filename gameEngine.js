@@ -76,7 +76,8 @@ function normalizeSettings(raw = {}) {
     nightDurationSec,
     enableMistress: raw.enableMistress !== false,
     enableManiac: raw.enableManiac !== false,
-    hideRoles: raw.hideRoles === true
+    hideRoles: raw.hideRoles === true,
+    isPrivate: raw.isPrivate === true
   };
 }
 
